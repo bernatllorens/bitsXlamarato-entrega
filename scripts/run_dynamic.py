@@ -1,0 +1,90 @@
+"""Prioritats 1 i 2 del repte: predicció dinàmica (a cada visita) i riscos competitius.
+
+Ús:
+    python scripts/run_dynamic.py --synthetic          # proves sense dades reals
+    python scripts/run_dynamic.py                      # PRO-ACT real a data/raw/proact/
+    python scripts/run_dynamic.py --processed DIR      # dades ja netejades (subjects.csv, visits_long.csv)
+    python scripts/run_dynamic.py --horizons 6 12 --competing-horizon 12
+
+Sortides a reports/<font>/:
+    dynamic_<fita>_<H>m/   AUC per nº de visita, calibratge, trajectòries de risc de pacients
+    competing/             CIF Aalen-Johansen (total, bulbar, espinal) i probabilitats per pacient
+Models a models/<font>/ (dynamic_*.joblib, competing_*.joblib) per a l'app.
+Historial: una línia per execució a reports/<font>/history.jsonl (--label "text"); vegeu compare_runs.py.
+"""
+import argparse
+from pathlib import Path
+
+from ela import competing, dynamic, history
+from ela.config import MODELS, PROACT_DIR, RAW, REPORTS
+from ela.features import prepare_visits
+from ela.proact import build_visits
+from ela.processed import build_visits_processed
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    src = ap.add_mutually_exclusive_group()
+    src.add_argument("--data-dir", type=Path, default=PROACT_DIR, help="CSV originals de PRO-ACT")
+    src.add_argument("--processed", type=Path, metavar="DIR",
+                     help="dades netejades (subjects.csv i visits_long.csv), en lloc de --data-dir")
+    src.add_argument("--synthetic", action="store_true")
+    ap.add_argument("--n-synthetic", type=int, default=1500)
+    ap.add_argument("--events", nargs="+", default=["peg", "niv"])
+    ap.add_argument("--horizons", nargs="+", type=float, default=[6, 12])
+    ap.add_argument("--competing-horizon", type=float, default=12)
+    ap.add_argument("--label", help="etiqueta de l'execució a l'historial (vegeu compare_runs.py)")
+    args = ap.parse_args()
+    run = history.new_run("run_dynamic", args.label)
+
+    source, data_dir = "proact", args.data_dir
+    if args.synthetic:
+        from ela.synthetic import write
+        source, data_dir = "synthetic", write(RAW / "proact_synthetic", n=args.n_synthetic)
+        print("⚠ Dades SINTÈTIQUES: els resultats només serveixen per provar el codi.")
+
+    v = prepare_visits(build_visits_processed(args.processed) if args.processed
+                       else build_visits(data_dir))
+    reports, models = REPORTS / source, MODELS / source
+    many = v.groupby("subject_id").size().loc[lambda s: s >= 5].index
+    examples = v[v["subject_id"].isin(many[:40])]   # els informes trien els que tenen visites prèvies
+    print(f"{len(v)} visites, {v['subject_id'].nunique()} pacients\n")
+
+    print("=== 1 · Predicció dinàmica (un landmark per visita) ===")
+    for event in args.events:
+        for h in args.horizons:
+            try:
+                res = dynamic.run(v, event, h)
+            except ValueError as e:
+                print(f"  {event} {h:g}m: {e}")
+                continue
+            run["results"] += history.dynamic_rows(res)
+            out = dynamic.save_report(res, reports, models, examples)
+            ms = "  ".join(f"{k}: AUC {m['auc']:.3f} [{m['auc_lo']:.3f}-{m['auc_hi']:.3f}]"
+                           for k, m in res.metrics.items())
+            print(f"  {event:4s} {h:>3g}m  landmarks={res.n_rows:6d}  pacients={res.n_patients:5d}  "
+                  f"prev={res.prevalence:.2f}  {ms}")
+            print("      " + res.metrics_by_visit.round(3).to_string(index=False).replace("\n", "\n      "))
+            print(f"      -> {out}")
+
+    print("\n=== 2 · Riscos competitius: què arriba primer? ===")
+    fe = competing.first_event_frame(v)
+    _, table = competing.cumulative_incidence(fe)
+    print(table.round(3).to_string(index=False))
+    try:
+        cres = competing.run_dynamic(v, args.competing_horizon)
+        run["results"] += history.competing_rows(cres)
+        for k, m in cres.metrics.items():
+            extra = f"  AUC VNI-abans-que-PEG={m['auc_niv_before_peg']:.3f}" if "auc_niv_before_peg" in m else ""
+            per = ", ".join(f"{c}: {a:.3f}" for c, a in m["auc_per_class"].items())
+            print(f"  {k}: AUC macro={m['auc_macro_ovr']:.3f} ({per}){extra}")
+        print(f"  classes: {cres.class_counts}")
+    except ValueError as e:
+        print(f"  model multiclasse: {e}")
+        cres = None
+    print(f"  -> {competing.save_report(fe, cres, reports, models, examples)}")
+    print(f"\nHistorial -> {history.append(run, reports)}")
+
+
+if __name__ == "__main__":
+    main()
